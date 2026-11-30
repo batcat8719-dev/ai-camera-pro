@@ -96,6 +96,13 @@ class AiPhotoEngine(
     private val faceDetector: FaceDetector
 ) {
 
+    private data class DepthSpec(
+        val label: String,
+        val downScale: Int,
+        val radius: Int,
+        val passes: Int
+    )
+
     companion object {
         const val DEFAULT_STUDIO_MODEL = "gemini-2.5-flash-image"
 
@@ -209,7 +216,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         if (files.isEmpty()) return null
         if (files.size == 1) return decodeOrientedBitmap(files.first(), maxDim = 1800)
 
-        // Mertens well-exposedness LUT (Gaussian centered at mid-gray 128)
         val wellExpLut = IntArray(256) { i ->
             val d = (i - 128) / 56.0
             (exp(-0.5 * d * d) * 255.0).toInt().coerceIn(8, 255)
@@ -246,7 +252,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                 val wArr = accW!!
 
                 if (isNightStack) {
-                    // S26 Ultra Nightography: multi-frame averaging kills sensor noise cleanly
                     for (i in 0 until total) {
                         val p = px[i]
                         rArr[i] += (p shr 16) and 0xFF
@@ -255,7 +260,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                         wArr[i] += 1
                     }
                 } else {
-                    // iPhone Smart HDR 5 Exposure Fusion (-2 EV / 0 EV / +2 EV pixel weighting)
                     for (i in 0 until total) {
                         val p = px[i]
                         val r = (p shr 16) and 0xFF
@@ -297,7 +301,7 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         return out
     }
 
-    // ==================== 3. COMPLETE FLAGSHIP AUTOPILOT PIPELINE ====================
+    // ==================== 3. COMPLETE FLAGSHIP V7.1 AUTOPILOT PIPELINE ====================
 
     fun processFlagshipAndSave(
         files: List<File>,
@@ -351,29 +355,37 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                 else -> ShotBlueprint.LANDSCAPE_SCENE
             }
 
-            // Step 3: Tight Editorial Autonomous Reframe (Fixes excess ceiling/fan!)
+            // Step 3: V7.1 Editorial Autonomous Reframe (Solo + 2-3 Person Group Wall/Clutter Trim!)
             val reframed = applyEditorialReframe(current, blueprint, faces, heroObj)
             if (reframed !== current) {
                 current.recycle()
                 current = reframed
                 toRecycle = current
-                tags.add(if (blueprint == ShotBlueprint.GROUP_SHOT || blueprint == ShotBlueprint.LANDSCAPE_SCENE) "3:4" else "4:5")
+                val finalRatio = current.width.toFloat() / current.height.coerceAtLeast(1)
+                tags.add(if (finalRatio >= 0.775f) "4:5" else "3:4")
             }
 
-            // Re-detect subject on final crop for pinpoint lighting & Studio Key-Light
+            // Re-detect subject(s) on final cropped frame for pinpoint lighting & Studio Key-Light
             val finalFaces = if (faces.isNotEmpty()) detectValidFaces(current) else emptyList()
             val curW = current.width
             val curH = current.height
             val subjectRect = when {
-                finalFaces.isNotEmpty() -> {
-                    val b = finalFaces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }!!.boundingBox
-                    clampRect(b, curW, curH)
-                }
+                finalFaces.size >= 2 -> clampRect(
+                    Rect(
+                        finalFaces.minOf { it.boundingBox.left },
+                        finalFaces.minOf { it.boundingBox.top },
+                        finalFaces.maxOf { it.boundingBox.right },
+                        finalFaces.maxOf { it.boundingBox.bottom }
+                    ),
+                    curW,
+                    curH
+                )
+                finalFaces.size == 1 -> clampRect(finalFaces.first().boundingBox, curW, curH)
                 heroObj != null -> detectHeroObject(current)?.let { clampRect(it, curW, curH) }
                 else -> null
             }
 
-            // Step 4: Flagship Photonic / ProVisual Lighting + Highlight Roll-Off + Photographic Style 3
+            // Step 4: V7.1 Photonic / ProVisual Lighting + Distinct Styles + Selfie Depth Boost
             val lit = applyFlagshipToneAndStyle(
                 src = current,
                 blueprint = blueprint,
@@ -388,20 +400,20 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
             }
             tags.add(style.label)
 
-            // Step 5: Variable Aperture Optical Depth (Clean Halo-Free Mask!)
-            val effectiveAperture = resolveEffectiveAperture(aperture, blueprint)
-            if (effectiveAperture != null) {
+            // Step 5: Variable Aperture Optical Depth (Now includes subtle f/3.5 on 2-3 person Groups!)
+            val effectiveDepth = resolveEffectiveDepth(aperture, blueprint, faces.size)
+            if (effectiveDepth != null) {
                 val depth = applyCleanOpticalBokeh(
                     current,
-                    downScale = effectiveAperture.downScale,
-                    radius = effectiveAperture.radius,
-                    passes = effectiveAperture.passes
+                    downScale = effectiveDepth.downScale,
+                    radius = effectiveDepth.radius,
+                    passes = effectiveDepth.passes
                 )
                 if (depth !== current) {
                     current.recycle()
                     current = depth
                     toRecycle = current
-                    tags.add(effectiveAperture.label)
+                    tags.add(effectiveDepth.label)
                 }
             }
 
@@ -420,19 +432,20 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         }
     }
 
-    private fun resolveEffectiveAperture(
+    private fun resolveEffectiveDepth(
         userAperture: ApertureSetting,
-        blueprint: ShotBlueprint
-    ): ApertureSetting? {
+        blueprint: ShotBlueprint,
+        faceCount: Int
+    ): DepthSpec? {
         if (blueprint == ShotBlueprint.OBJECT_HERO || blueprint == ShotBlueprint.LANDSCAPE_SCENE) return null
-        if (blueprint == ShotBlueprint.GROUP_SHOT && userAperture == ApertureSetting.AUTO) return null
         return when (userAperture) {
             ApertureSetting.AUTO -> when (blueprint) {
-                ShotBlueprint.SOLO_PORTRAIT -> ApertureSetting.F_28
-                ShotBlueprint.SELFIE_PRO -> ApertureSetting.F_40
+                ShotBlueprint.SOLO_PORTRAIT -> DepthSpec("f/2.8", 2, 3, 2)
+                ShotBlueprint.SELFIE_PRO -> DepthSpec("f/4.0", 2, 2, 2)
+                ShotBlueprint.GROUP_SHOT -> if (faceCount <= 3) DepthSpec("f/3.5", 2, 2, 2) else null
                 else -> null
             }
-            else -> userAperture
+            else -> DepthSpec(userAperture.label, userAperture.downScale, userAperture.radius, userAperture.passes)
         }
     }
 
@@ -464,7 +477,7 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         return clean
     }
 
-    // ==================== STEP 3: EDITORIAL REFRAME (NO EXCESS CEILING/FAN!) ====================
+    // ==================== STEP 3: V7.1 EDITORIAL REFRAME (SOLO + GROUP) ====================
 
     private fun applyEditorialReframe(
         src: Bitmap,
@@ -474,9 +487,18 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
     ): Bitmap {
         val w = src.width
         val h = src.height
-        val targetRatio = when (blueprint) {
-            ShotBlueprint.SOLO_PORTRAIT, ShotBlueprint.SELFIE_PRO, ShotBlueprint.OBJECT_HERO -> 4f / 5f
-            ShotBlueprint.GROUP_SHOT, ShotBlueprint.LANDSCAPE_SCENE -> 3f / 4f
+
+        // 2-person portraits use tight 4:5 editorial ratio when both fit comfortably!
+        val groupFits45 = blueprint == ShotBlueprint.GROUP_SHOT &&
+            faces.size == 2 &&
+            (faces.maxOf { it.boundingBox.right } - faces.minOf { it.boundingBox.left }) < w * 0.68f
+
+        val targetRatio = when {
+            blueprint == ShotBlueprint.SOLO_PORTRAIT ||
+                blueprint == ShotBlueprint.SELFIE_PRO ||
+                blueprint == ShotBlueprint.OBJECT_HERO ||
+                groupFits45 -> 4f / 5f
+            else -> 3f / 4f
         }
 
         val currentRatio = w.toFloat() / h.toFloat()
@@ -500,8 +522,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                     val faceWidthFrac = fBox.width().toFloat() / cropW.toFloat()
                     val emptyTopFrac = fBox.top.toFloat() / h.toFloat()
 
-                    // If excess ceiling/fan is above head (like > 19% empty top) and face isn't huge,
-                    // tighten crop proportionally so ceiling/fan gets cleanly cropped out!
                     if (emptyTopFrac > 0.19f && faceWidthFrac < 0.25f) {
                         val trimScale = when {
                             emptyTopFrac > 0.27f && faceWidthFrac < 0.20f -> 0.78f
@@ -512,7 +532,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                         cropH = (cropH * trimScale).toInt().coerceAtLeast(200)
                     }
 
-                    // Editorial headroom: only ~0.48–0.65x faceHeight above forehead (12–16% top margin)
                     val desiredLeft = (fBox.centerX() - cropW * 0.50f).toInt()
                     val idealTopByHeadroom = (fBox.top - fBox.height() * 0.58f).toInt()
                     val idealTopByThirds = (fBox.centerY() - cropH * 0.25f).toInt()
@@ -533,11 +552,32 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                         faces.maxOf { it.boundingBox.right }.toFloat(),
                         faces.maxOf { it.boundingBox.bottom }.toFloat()
                     )
-                    val desiredLeft = (union.centerX() - cropW * 0.50f).toInt()
+                    val emptyTopFrac = union.top / h.toFloat()
                     val avgFaceH = faces.map { it.boundingBox.height() }.average().toFloat()
-                    val desiredTop = (union.top - avgFaceH * 0.65f).toInt()
+
+                    // Trim excess empty wall/ceiling & corner distractions while keeping generous shoulder room
+                    val minNeededW = (union.width() + avgFaceH * 1.45f).coerceAtMost(w.toFloat())
+                    if (emptyTopFrac > 0.18f && minNeededW < cropW * 0.92f) {
+                        val desiredScale = when {
+                            emptyTopFrac > 0.30f -> 0.78f
+                            emptyTopFrac > 0.23f -> 0.84f
+                            else -> 0.90f
+                        }
+                        val safeMinScale = (minNeededW / cropW.toFloat()).coerceIn(0.75f, 1.0f)
+                        val trimScale = max(desiredScale, safeMinScale)
+                        cropW = (cropW * trimScale).toInt().coerceAtLeast(160)
+                        cropH = (cropH * trimScale).toInt().coerceAtLeast(200)
+                    }
+
+                    val desiredLeft = (union.centerX() - cropW * 0.50f).toInt()
+                    val idealTopByHeadroom = (union.top - avgFaceH * 0.62f).toInt()
+                    val idealTopByThirds = (union.centerY() - cropH * 0.27f).toInt()
+                    val desiredTop = max(idealTopByHeadroom, idealTopByThirds)
+                    val safeHairTop = (union.top - avgFaceH * 0.45f).toInt()
+                    val finalTop = min(desiredTop, safeHairTop)
+
                     cropLeft = desiredLeft.coerceIn(0, (w - cropW).coerceAtLeast(0))
-                    cropTop = desiredTop.coerceIn(0, (h - cropH).coerceAtLeast(0))
+                    cropTop = finalTop.coerceIn(0, (h - cropH).coerceAtLeast(0))
                 }
             }
 
@@ -598,7 +638,7 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         return (sumX / sumW).toFloat().coerceIn(0.32f, 0.68f) to (sumY / sumW).toFloat().coerceIn(0.32f, 0.68f)
     }
 
-    // ==================== STEP 4: PHOTONIC HDR + PROVISUAL + PHOTOGRAPHIC STYLES 3 ====================
+    // ==================== STEP 4: V7.1 DISTINCT FLAGSHIP STYLES & SELFIE DEPTH ====================
 
     private fun applyFlagshipToneAndStyle(
         src: Bitmap,
@@ -665,28 +705,38 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         val isHuman = blueprint == ShotBlueprint.SOLO_PORTRAIT ||
             blueprint == ShotBlueprint.SELFIE_PRO ||
             blueprint == ShotBlueprint.GROUP_SHOT
+        val isSelfie = blueprint == ShotBlueprint.SELFIE_PRO
         val isBacklit = subjMean < 105f && p98 > 230
 
-        // 4A. True Neutral AWB (Eliminates indoor yellow/orange cast!)
+        // 4A. True Neutral AWB + Distinct Style Color Temperature
         val avgR = (sumR / sampleCount).toFloat().coerceAtLeast(1f)
         val avgG = (sumG / sampleCount).toFloat().coerceAtLeast(1f)
         val avgB = (sumB / sampleCount).toFloat().coerceAtLeast(1f)
         val avgGray = (avgR + avgG + avgB) / 3f
 
-        // Stronger correction if indoor bulb creates warm orange cast
         val wbStrength = if (avgR > avgB * 1.12f) 0.48f else 0.34f
         var gainR = (1f + (avgGray / avgR - 1f) * wbStrength).coerceIn(0.86f, 1.10f)
         var gainG = (1f + (avgGray / avgG - 1f) * wbStrength).coerceIn(0.91f, 1.08f)
         var gainB = (1f + (avgGray / avgB - 1f) * wbStrength).coerceIn(0.88f, 1.14f)
 
-        // Photographic Style 3 White Balance Personality
         when (style) {
-            PhotoStyle.AMBER_FILM -> { gainR *= 1.03f; gainB *= 0.95f }
-            PhotoStyle.S26_VIVID -> { gainB *= 1.02f }
+            PhotoStyle.AMBER_FILM -> {
+                gainR *= 1.06f
+                gainG *= 1.01f
+                gainB *= 0.90f
+            }
+            PhotoStyle.S26_VIVID -> {
+                gainR *= 0.99f
+                gainB *= 1.035f
+            }
+            PhotoStyle.STUDIO_LIGHT -> {
+                gainR *= 1.015f
+                gainB *= 0.99f
+            }
             else -> {}
         }
 
-        // 4B. Highlight-Safe Filmic HDR Tone Curve (Fixes white-shirt clipping!)
+        // 4B. Highlight-Safe Filmic HDR + Rich Blacks (Eliminates flat indoor selfie look!)
         val targetMid = if (isHuman) 126f else 120f
         val refLuma = (if (isHuman) subjMean * 0.65f + p50 * 0.35f else p50.toFloat()).coerceIn(32f, 225f)
         val gamma = when {
@@ -695,8 +745,13 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
             refLuma > targetMid + 24f -> (1.0f + ((refLuma - targetMid - 24f) / 210f)).coerceIn(1.0f, 1.18f)
             else -> 1.0f
         }
-        // NEVER clip bright whites when bright clothing/sky is present!
-        val blackClip = min(p02 * 0.55f, 14f) / 255f
+
+        // Deeper black anchor for selfies & high-contrast styles; matte toe lift for FILM 3
+        val blackClip = if (style == PhotoStyle.AMBER_FILM) {
+            min(p02 * 0.35f, 8f) / 255f
+        } else {
+            min(p02 * 0.75f, 18f) / 255f
+        }
         val whiteClip = if (hiFrac > 0.04f || p98 > 235) 1.0f else max(p98.toFloat(), 246f) / 255f
         val span = (whiteClip - blackClip).coerceAtLeast(0.50f)
 
@@ -704,23 +759,29 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
             isNight -> 0.40f
             isBacklit -> 0.36f
             refLuma < 92f -> 0.24f
-            else -> 0.08f
+            isSelfie -> 0.04f // Keep natural shadow depth on indoor selfies
+            else -> 0.07f
         }
+
         val sCurveBlend = when (style) {
-            PhotoStyle.S26_VIVID -> 0.28f
-            PhotoStyle.NOIR_GRAIN -> 0.34f
-            PhotoStyle.AMBER_FILM -> 0.22f
-            else -> if (isHuman) 0.14f else 0.22f
+            PhotoStyle.S26_VIVID -> 0.34f
+            PhotoStyle.NOIR_GRAIN -> 0.38f
+            PhotoStyle.STUDIO_LIGHT -> 0.26f
+            PhotoStyle.AMBER_FILM -> 0.24f
+            PhotoStyle.TRUE_PRO -> if (isSelfie) 0.22f else if (isHuman) 0.19f else 0.24f
         }
 
         val toneLut = IntArray(256)
         for (i in 0..255) {
             var t = ((i / 255f - blackClip) / span).coerceIn(0f, 1f)
             t = t.pow(gamma)
-            // Lift shadows smoothly without lifting whites
             t = (t + (1f - t) * (1f - t) * t * shadowLift).coerceIn(0f, 1f)
             val s = t * t * (3f - 2f * t)
             t = t * (1f - sCurveBlend) + s * sCurveBlend
+            // Subtle analog matte black toe lift for FILM 3
+            if (style == PhotoStyle.AMBER_FILM) {
+                t = 0.035f + t * 0.945f
+            }
             // Filmic highlight roll-off shoulder above 0.74 (protects white shirts & sky!)
             if (t > 0.74f) {
                 val excess = t - 0.74f
@@ -729,20 +790,24 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
             toneLut[i] = (t * 255f + 0.5f).toInt().coerceIn(0, 255)
         }
 
-        // Studio Key-Light coordinates (for STUDIO style)
-        val subjCx = ((sLeft + sRight) * 0.5f)
-        val subjCy = ((sTop + sBottom) * 0.5f)
-        val subjRad = max((sRight - sLeft), (sBottom - sTop)).toFloat().coerceAtLeast(w * 0.22f) * 1.35f
+        // Studio Key-Light coordinates (Covers solo face OR full 2-3 person group!)
+        val subjCx = (sLeft + sRight) * 0.5f
+        val subjCy = (sTop + sBottom) * 0.5f
+        val subjRad = max(sRight - sLeft, sBottom - sTop).toFloat().coerceAtLeast(w * 0.26f) * 1.40f
         val invSubjRad2 = 1f / (subjRad * subjRad)
 
         val invHalfW = 2f / w.toFloat()
         val invHalfH = 2f / h.toFloat()
         val vigStrength = when (style) {
-            PhotoStyle.STUDIO_LIGHT -> 0.20f
-            PhotoStyle.AMBER_FILM, PhotoStyle.NOIR_GRAIN -> 0.16f
-            else -> if (blueprint == ShotBlueprint.LANDSCAPE_SCENE) 0.06f else 0.10f
+            PhotoStyle.STUDIO_LIGHT -> 0.24f
+            PhotoStyle.AMBER_FILM, PhotoStyle.NOIR_GRAIN -> 0.18f
+            else -> if (isSelfie) 0.13f else if (blueprint == ShotBlueprint.LANDSCAPE_SCENE) 0.06f else 0.10f
         }
-        val addGrain = (style == PhotoStyle.AMBER_FILM || style == PhotoStyle.NOIR_GRAIN)
+        val grainStrength = when (style) {
+            PhotoStyle.AMBER_FILM -> 0.72f
+            PhotoStyle.NOIR_GRAIN -> 0.65f
+            else -> 0f
+        }
 
         for (py in 0 until h) {
             val row = py * w
@@ -758,36 +823,52 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
 
                 val lum0 = (77 * r0 + 150 * g0 + 29 * b0) shr 8
                 val lum1 = toneLut[lum0]
-                val ratio = ((lum1 + 3f) / (lum0 + 3f)).coerceIn(0.62f, 1.90f)
+                val ratio = ((lum1 + 3f) / (lum0 + 3f)).coerceIn(0.60f, 1.92f)
 
                 var r = r0 * ratio * 0.72f + toneLut[r0] * 0.28f
                 var g = g0 * ratio * 0.72f + toneLut[g0] * 0.28f
                 var b = b0 * ratio * 0.72f + toneLut[b0] * 0.28f
 
-                // Studio Portrait Key-Light (gently brightens face & adds depth to background)
+                // FILM 3 Cinema Split-Tone (Subtle cool teal in deep shadows, warm amber in highlights)
+                if (style == PhotoStyle.AMBER_FILM && lum0 < 72) {
+                    val shW = (72 - lum0) / 72f
+                    b += shW * 10f
+                    g += shW * 4f
+                }
+
+                // STUDIO Portrait Key-Light + Dramatic Background Falloff
                 if (style == PhotoStyle.STUDIO_LIGHT && isHuman) {
                     val dxS = px - subjCx
                     val dist2 = (dxS * dxS + dyS * dyS) * invSubjRad2
-                    val keyBoost = if (dist2 < 1f) (1.09f - 0.09f * dist2) else (1.0f - min(0.16f, (dist2 - 1f) * 0.06f))
+                    val keyBoost = if (dist2 < 1f) {
+                        1.14f - 0.14f * dist2
+                    } else {
+                        1.0f - min(0.26f, (dist2 - 1f) * 0.10f)
+                    }
                     r *= keyBoost; g *= keyBoost; b *= keyBoost
                 }
 
-                // Natural Wheatish Skin-Hue Guard + Style Saturation
+                // Natural Wheatish Skin Guard + Distinct Style Vibrance
                 if (style == PhotoStyle.NOIR_GRAIN) {
                     val mono = (0.30f * r + 0.59f * g + 0.11f * b)
                     r = mono; g = mono; b = mono
                 } else {
                     val avgC = (r + g + b) / 3f
                     val isSkin = r > g && g > b && (r - b) > 12f && (r - g) < 88f
-                    if (isSkin && (r - g) > 42f) {
-                        // Gently tame excessive orange cast on skin while keeping healthy warmth
+                    if (isSkin && (r - g) > 42f && style != PhotoStyle.AMBER_FILM) {
                         r = r * 0.965f + g * 0.035f
                     }
                     val satMult = when {
-                        isSkin -> if (style == PhotoStyle.S26_VIVID) 1.01f else 0.96f
-                        style == PhotoStyle.S26_VIVID -> 1.24f
-                        style == PhotoStyle.AMBER_FILM -> 1.06f
-                        else -> 1.11f
+                        isSkin -> when (style) {
+                            PhotoStyle.S26_VIVID -> 1.03f
+                            PhotoStyle.AMBER_FILM -> 0.94f
+                            PhotoStyle.STUDIO_LIGHT -> 0.98f
+                            else -> 0.96f
+                        }
+                        style == PhotoStyle.S26_VIVID -> 1.34f
+                        style == PhotoStyle.AMBER_FILM -> 1.04f
+                        style == PhotoStyle.STUDIO_LIGHT -> 1.06f
+                        else -> 1.12f
                     }
                     r = avgC + (r - avgC) * satMult
                     g = avgC + (g - avgC) * satMult
@@ -800,10 +881,10 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                 val vig = 1f - vigStrength * d2
                 r *= vig; g *= vig; b *= vig
 
-                // Photographic Styles 3 Fine Luminance Film Grain (in shadows/midtones)
-                if (addGrain) {
+                // Fine Luminance Film Grain for FILM 3 & NOIR
+                if (grainStrength > 0f) {
                     val hash = ((idx * 1103515245 + 12345) shr 16) and 0x1F
-                    val grain = (hash - 16) * 0.55f
+                    val grain = (hash - 16) * grainStrength
                     r += grain; g += grain; b += grain
                 }
 
@@ -814,11 +895,12 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
             }
         }
 
-        // ProVisual / Photonic Micro-Sharpening (noise-gated so skin stays natural, eyes & cloth crisp)
+        // ProVisual / Photonic Micro-Sharpening
         val sharpAmt = when {
-            style == PhotoStyle.S26_VIVID -> 0.44f
+            style == PhotoStyle.S26_VIVID -> 0.48f
             blueprint == ShotBlueprint.OBJECT_HERO || blueprint == ShotBlueprint.LANDSCAPE_SCENE -> 0.42f
-            else -> 0.28f
+            isSelfie -> 0.34f
+            else -> 0.30f
         }
         applyNoiseGatedSharpen(pixels, w, h, sharpAmt)
 
@@ -873,7 +955,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         for (i in 0 until mw * mh) {
             val conf = buf.float
             if (conf > 0.62f) fgPixels++
-            // Tighter foreground threshold removes stray sharp background patches between arm & waist!
             val t = ((conf - 0.42f) / 0.42f).coerceIn(0f, 1f)
             val smooth = t * t * (3f - 2f * t)
             alphaA[i] = (smooth * 255f).toInt().coerceIn(0, 255)
@@ -882,7 +963,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
         val fgRatio = fgPixels.toFloat() / (mw * mh).coerceAtLeast(1)
         if (fgRatio < 0.06f || fgRatio > 0.92f) return src
 
-        // 2-Pass Smooth Morphological Cleanup (erodes stray elbow/waist patches, then feathers smoothly)
         val alphaB = IntArray(mw * mh)
         for (y in 0 until mh) {
             val y0 = (y - 1).coerceAtLeast(0) * mw
@@ -894,7 +974,6 @@ Avoid: waxy skin, plastic skin, airbrushed skin, beauty filter, dead eyes, HDR h
                 val minN = minOf(
                     alphaA[y0 + x], alphaA[y1 + x0], alphaA[y1 + x], alphaA[y1 + x2], alphaA[y2 + x]
                 )
-                // Gentle erosion blends away isolated background islands near sleeves
                 alphaB[y1 + x] = (alphaA[y1 + x] * 3 + minN * 2) / 5
             }
         }
