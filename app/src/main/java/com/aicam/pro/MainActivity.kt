@@ -96,7 +96,7 @@ import kotlin.math.atan2
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
-    private enum class CamMode { AUTOPILOT, PANORAMA, VIDEO, MANUAL }
+    private enum class CamMode { AUTOPILOT, MANUAL }
 
     private enum class WbPreset(val label: String, val mode: Int) {
         AUTO("WB: AUTO", CameraMetadata.CONTROL_AWB_MODE_AUTO),
@@ -144,13 +144,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var btnVoice: TextView
     private lateinit var btnAiStudio: TextView
     private lateinit var btnDirector: TextView
-    private lateinit var btnZUW: TextView
     private lateinit var btnZ1: TextView
     private lateinit var btnZ15: TextView
     private lateinit var btnZ2: TextView
     private lateinit var btnZ3: TextView
     private lateinit var tabAutopilot: TextView
-    private lateinit var tabPano: TextView
     private lateinit var tabVideo: TextView
     private lateinit var tabManual: TextView
     private lateinit var btnGalleryWrap: FrameLayout
@@ -168,6 +166,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var currentStyle = PhotoStyle.TRUE_PRO
     private var currentAperture = ApertureSetting.AUTO
     private var currentWb = WbPreset.AUTO
+    private var isVideoMode = false
     private var isRecording = false
     private var isFusionEnabled = true
     private var isHistogramEnabled = true
@@ -180,8 +179,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isoRange: Range<Int>? = null
     private var exposureRange: Range<Long>? = null
     private var minFocusDistance: Float = 0f
-    private var minZoomRatio: Float = 1.0f
-    private var hasUltraWide: Boolean = false
     private var activeShutterSteps: List<Pair<String, Long>> = emptyList()
     private var hasOis = false
     private var hasEis = false
@@ -190,11 +187,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var supportsHqAberration = false
     private var hardwareReport: String = "Scanning..."
     private var lastSavedUri: Uri? = null
-
-    // Panorama capture state
-    @Volatile private var isPanoRunning = false
-    @Volatile private var stopPanoRequested = false
-    private val panoFiles = mutableListOf<File>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var analysisExecutor: ExecutorService
@@ -215,7 +207,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     @Volatile private var latestAvgLuma = 128
     @Volatile private var latestHighlightRatio = 0f
     @Volatile private var latestHasHuman = false
-    @Volatile private var usedUltraWideLens = false
     private var lastAx = 0f
     private var lastAy = 0f
     private var lastAz = 0f
@@ -226,8 +217,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastObjectAutoClickSig = ""
     private var lastAutoFocusTime = 0L
     private var lastEvAdjustTime = 0L
-    private var lastManualZoomTime = 0L
-    private var lastAutoLensTime = 0L
     private var lastHardwareProfileTime = 0L
     private var lastStatusHoldUntil = 0L
     private var lastAppliedEnvTag = ""
@@ -281,7 +270,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val faceOptions = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setMinFaceSize(0.10f)
+            .setMinFaceSize(0.11f)
             .enableTracking()
             .build()
         faceDetector = FaceDetection.getClient(faceOptions)
@@ -356,13 +345,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnVoice = findViewById(R.id.btnVoice)
         btnAiStudio = findViewById(R.id.btnAiStudio)
         btnDirector = findViewById(R.id.btnDirector)
-        btnZUW = findViewById(R.id.btnZUW)
         btnZ1 = findViewById(R.id.btnZ1)
         btnZ15 = findViewById(R.id.btnZ15)
         btnZ2 = findViewById(R.id.btnZ2)
         btnZ3 = findViewById(R.id.btnZ3)
         tabAutopilot = findViewById(R.id.tabAutopilot)
-        tabPano = findViewById(R.id.tabPano)
         tabVideo = findViewById(R.id.tabVideo)
         tabManual = findViewById(R.id.tabManual)
         btnGalleryWrap = findViewById(R.id.btnGalleryWrap)
@@ -407,7 +394,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnGalleryWrap.background = makePill("#B316161C", "#44FFFFFF", 14, 1)
         ivGalleryThumb.clipToOutline = true
 
-        listOf(btnZUW, btnZ1, btnZ15, btnZ2, btnZ3).forEach {
+        listOf(btnZ1, btnZ15, btnZ2, btnZ3).forEach {
             it.background = makePill("#8014141A", "#22FFFFFF", 14, 1)
         }
     }
@@ -425,20 +412,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun styleShutterButton() {
         val ringColor = when {
             isRecording -> "#FF2E4D"
-            isPanoRunning -> "#38BDF8"
-            currentMode == CamMode.AUTOPILOT -> "#CCFF00"
-            currentMode == CamMode.PANORAMA -> "#38BDF8"
+            currentMode == CamMode.AUTOPILOT && !isVideoMode -> "#CCFF00"
             else -> "#FFFFFF"
         }
         btnCaptureOuter.background = makePill("#26000000", ringColor, 38, 3)
 
         val lp = vCaptureInner.layoutParams as FrameLayout.LayoutParams
         when {
-            (currentMode == CamMode.VIDEO && isRecording) || isPanoRunning -> {
+            isVideoMode && isRecording -> {
                 lp.width = dp(28); lp.height = dp(28)
-                vCaptureInner.background = makePill(if (isPanoRunning) "#38BDF8" else "#FF2E4D", "#00000000", 8, 0)
+                vCaptureInner.background = makePill("#FF2E4D", "#00000000", 8, 0)
             }
-            currentMode == CamMode.VIDEO -> {
+            isVideoMode -> {
                 lp.width = dp(58); lp.height = dp(58)
                 vCaptureInner.background = makePill("#FF2E4D", "#00000000", 29, 0)
             }
@@ -456,26 +441,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun updateUIState() {
-        val isAuto = currentMode == CamMode.AUTOPILOT
-        val isVideo = currentMode == CamMode.VIDEO
-        val isPano = currentMode == CamMode.PANORAMA
-        val isManual = currentMode == CamMode.MANUAL
+        val showPhotoChips = !isVideoMode
+        manualPanel.visibility = if (currentMode == CamMode.MANUAL && !isVideoMode) View.VISIBLE else View.GONE
+        chipScroll.visibility = if (currentMode == CamMode.MANUAL) View.GONE else View.VISIBLE
+        tvCoach.visibility = if (currentMode == CamMode.MANUAL) View.GONE else View.VISIBLE
 
-        manualPanel.visibility = if (isManual) View.VISIBLE else View.GONE
-        chipScroll.visibility = if (isAuto || isVideo) View.VISIBLE else View.GONE
-        tvCoach.visibility = if (isManual) View.GONE else View.VISIBLE
-
-        btnStyle.visibility = if (isAuto) View.VISIBLE else View.GONE
-        btnAperture.visibility = if (isAuto) View.VISIBLE else View.GONE
-        btnHdrNight.visibility = if (isAuto) View.VISIBLE else View.GONE
-        btnAutoClick.visibility = if (isAuto) View.VISIBLE else View.GONE
-        btnAiStudio.visibility = if (isAuto) View.VISIBLE else View.GONE
-        btnZUW.visibility = if (hasUltraWide) View.VISIBLE else View.GONE
+        btnStyle.visibility = if (showPhotoChips) View.VISIBLE else View.GONE
+        btnAperture.visibility = if (showPhotoChips) View.VISIBLE else View.GONE
+        btnHdrNight.visibility = if (showPhotoChips) View.VISIBLE else View.GONE
+        btnAutoClick.visibility = if (showPhotoChips) View.VISIBLE else View.GONE
+        btnAiStudio.visibility = if (showPhotoChips) View.VISIBLE else View.GONE
 
         tvFocus.visibility = if (minFocusDistance > 0f) View.VISIBLE else View.GONE
         seekFocus.visibility = if (minFocusDistance > 0f) View.VISIBLE else View.GONE
 
-        if (isVideo) {
+        if (isVideoMode) {
             btnFlash.text = if (torchEnabled) "⚡ON" else "⚡OFF"
         } else {
             btnFlash.text = when (flashMode) {
@@ -491,7 +471,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnAperture.text = currentAperture.label
         styleChip(btnAperture, currentAperture != ApertureSetting.AUTO, "#C084FC", "#09090B")
 
-        btnHdrNight.text = if (isFusionEnabled) "DEEP FUSION" else "SINGLE HQ"
+        btnHdrNight.text = if (isFusionEnabled) "HDR5/NIGHT" else "BURST ONLY"
         styleChip(btnHdrNight, isFusionEnabled, "#27272A", "#CCFF00")
 
         styleChip(btnHist, isHistogramEnabled, "#27272A", "#CCFF00")
@@ -504,16 +484,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         btnWb.text = currentWb.label
 
-        styleChip(tabAutopilot, isAuto, "#CCFF00", "#09090B")
-        styleChip(tabPano, isPano, "#38BDF8", "#09090B")
-        styleChip(tabVideo, isVideo, "#FF2E4D", "#FFFFFF")
-        styleChip(tabManual, isManual, "#CCFF00", "#09090B")
+        styleChip(tabAutopilot, !isVideoMode && currentMode == CamMode.AUTOPILOT, "#CCFF00", "#09090B")
+        styleChip(tabVideo, isVideoMode, "#FF2E4D", "#FFFFFF")
+        styleChip(tabManual, !isVideoMode && currentMode == CamMode.MANUAL, "#CCFF00", "#09090B")
 
-        tvAiStatus.visibility = if (pendingApiJobs > 0 || isCapturingPhoto || isPanoRunning) View.VISIBLE else View.GONE
-        if (isPanoRunning) {
-            tvAiStatus.text = "✦ PANORAMA (${panoFiles.size}/5) — PAN RIGHT →"
-        } else if (isCapturingPhoto) {
-            tvAiStatus.text = "✦ DEEP FUSION DENOISING..."
+        tvAiStatus.visibility = if (pendingApiJobs > 0 || isCapturingPhoto) View.VISIBLE else View.GONE
+        if (isCapturingPhoto) {
+            tvAiStatus.text = "✦ FLAGSHIP ENGINE PROCESSING..."
         } else if (pendingApiJobs > 0) {
             tvAiStatus.text = "✦ API STUDIO ($pendingApiJobs)..."
         }
@@ -536,15 +513,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnGemini.setOnLongClickListener { showApiSettingsDialog(); true }
 
         btnFlip.setOnClickListener {
-            if (isRecording || isCapturingPhoto || isPanoRunning) return@setOnClickListener
+            if (isRecording || isCapturingPhoto) return@setOnClickListener
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
             } else {
                 CameraSelector.LENS_FACING_BACK
             }
-            if (currentMode == CamMode.MANUAL || currentMode == CamMode.PANORAMA) {
-                currentMode = CamMode.AUTOPILOT
-            }
+            if (currentMode == CamMode.MANUAL) currentMode = CamMode.AUTOPILOT
             stablePerfectFrames = 0
             lastObjectAutoClickSig = ""
             currentEvIndex = 0
@@ -553,26 +528,43 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             startCamera()
         }
 
-        tabAutopilot.setOnClickListener { switchMode(CamMode.AUTOPILOT) }
-        tabPano.setOnClickListener {
-            if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                lensFacing = CameraSelector.LENS_FACING_BACK
-                switchMode(CamMode.PANORAMA, forceRestart = true)
-            } else {
-                switchMode(CamMode.PANORAMA)
-            }
+        tabAutopilot.setOnClickListener {
+            if (isCapturingPhoto) return@setOnClickListener
+            if (isRecording) stopVideoRecording()
+            val needRestart = isVideoMode
+            isVideoMode = false
+            currentMode = CamMode.AUTOPILOT
+            torchEnabled = false
+            lastObjectAutoClickSig = ""
+            updateUIState()
+            if (needRestart) startCamera() else applyManualOrAutoControl()
         }
-        tabVideo.setOnClickListener { switchMode(CamMode.VIDEO) }
+
+        tabVideo.setOnClickListener {
+            if (isCapturingPhoto || isVideoMode) return@setOnClickListener
+            isVideoMode = true
+            currentMode = CamMode.AUTOPILOT
+            torchEnabled = false
+            updateUIState()
+            startCamera()
+        }
+
         tabManual.setOnClickListener {
+            if (isCapturingPhoto) return@setOnClickListener
+            if (isRecording) stopVideoRecording()
             if (isoRange == null || activeShutterSteps.isEmpty()) {
                 Toast.makeText(this, "Ye lens manual ISO/Shutter support nahi karta", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            switchMode(CamMode.MANUAL)
+            val needRestart = isVideoMode
+            isVideoMode = false
+            currentMode = CamMode.MANUAL
+            updateUIState()
+            if (needRestart) startCamera() else applyManualOrAutoControl()
         }
 
         btnFlash.setOnClickListener {
-            if (currentMode == CamMode.VIDEO) {
+            if (isVideoMode) {
                 torchEnabled = !torchEnabled
                 camera?.cameraControl?.enableTorch(torchEnabled)
             } else {
@@ -603,7 +595,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnHdrNight.setOnClickListener {
             isFusionEnabled = !isFusionEnabled
             updateUIState()
-            val msg = if (isFusionEnabled) "Deep Fusion Denoise & Smart HDR 5 ON" else "Fast Single HQ Mode"
+            val msg = if (isFusionEnabled) "Smart HDR 5 & Nightography Stacking ON" else "Fast Burst Mode Only"
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
@@ -645,46 +637,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (key.isBlank()) showApiSettingsDialog() else askGeminiCreativeDirector(key)
         }
 
-        btnZUW.setOnClickListener { setQuickZoom(minZoomRatio, "13mm", userInitiated = true) }
-        btnZ1.setOnClickListener { setQuickZoom(1.0f, "24mm", userInitiated = true) }
-        btnZ15.setOnClickListener { setQuickZoom(1.5f, "35mm", userInitiated = true) }
-        btnZ2.setOnClickListener { setQuickZoom(2.0f, "48mm", userInitiated = true) }
-        btnZ3.setOnClickListener { setQuickZoom(3.0f, "72mm", userInitiated = true) }
+        btnZ1.setOnClickListener { setQuickZoom(1.0f, "24mm") }
+        btnZ15.setOnClickListener { setQuickZoom(1.5f, "35mm") }
+        btnZ2.setOnClickListener { setQuickZoom(2.0f, "48mm") }
+        btnZ3.setOnClickListener { setQuickZoom(3.0f, "72mm") }
 
         btnGalleryWrap.setOnClickListener { openLastPhotoInGallery() }
 
         btnCaptureOuter.setOnClickListener {
-            when (currentMode) {
-                CamMode.VIDEO -> if (isRecording) stopVideoRecording() else startVideoRecording()
-                CamMode.PANORAMA -> {
-                    if (isPanoRunning) {
-                        stopPanoRequested = true
-                    } else {
-                        startPanoramaCapture()
-                    }
-                }
-                else -> triggerCapture(isAuto = false)
+            if (isVideoMode) {
+                if (isRecording) stopVideoRecording() else startVideoRecording()
+            } else {
+                triggerCapture(isAuto = false)
             }
-        }
-    }
-
-    private fun switchMode(target: CamMode, forceRestart: Boolean = false) {
-        if (isCapturingPhoto || isPanoRunning) return
-        if (isRecording) stopVideoRecording()
-        val wasVideo = (currentMode == CamMode.VIDEO)
-        val willBeVideo = (target == CamMode.VIDEO)
-        currentMode = target
-        torchEnabled = false
-        lastObjectAutoClickSig = ""
-        updateUIState()
-        if (target == CamMode.PANORAMA) {
-            tvBadge.text = "✦ PANORAMA • WIDE STITCH"
-            showCoachStatus("Shutter dabao aur phone dheere RIGHT → ghumao", "#38BDF8", 4500L)
-        }
-        if (forceRestart || wasVideo != willBeVideo) {
-            startCamera()
-        } else {
-            applyManualOrAutoControl()
         }
     }
 
@@ -711,30 +676,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun setQuickZoom(ratio: Float, eqLabel: String, userInitiated: Boolean) {
+    private fun setQuickZoom(ratio: Float, eqLabel: String) {
         val cam = camera ?: return
         val zState = cam.cameraInfo.zoomState.value ?: return
         val clamped = ratio.coerceIn(zState.minZoomRatio, zState.maxZoomRatio.coerceAtMost(10f))
         cam.cameraControl.setZoomRatio(clamped)
-        usedUltraWideLens = clamped < 0.95f
-        if (userInitiated) lastManualZoomTime = System.currentTimeMillis()
         tvZoom.text = eqLabel
-    }
-
-    private fun autoSwitchLensIfSupported(wantUltraWide: Boolean) {
-        if (!hasUltraWide) return
-        val now = System.currentTimeMillis()
-        // Respect user's manual zoom for 10 seconds
-        if (now - lastManualZoomTime < 10_000L || now - lastAutoLensTime < 2200L) return
-        if (wantUltraWide == usedUltraWideLens) return
-        lastAutoLensTime = now
-        runOnUiThread {
-            if (wantUltraWide) {
-                setQuickZoom(minZoomRatio, "13mm UW", userInitiated = false)
-            } else {
-                setQuickZoom(1.0f, "24mm", userInitiated = false)
-            }
-        }
     }
 
     private fun openLastPhotoInGallery() {
@@ -778,8 +725,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val nextZoom = (zState.zoomRatio * detector.scaleFactor)
                     .coerceIn(zState.minZoomRatio, zState.maxZoomRatio.coerceAtMost(10f))
                 cam.cameraControl.setZoomRatio(nextZoom)
-                usedUltraWideLens = nextZoom < 0.95f
-                lastManualZoomTime = System.currentTimeMillis()
                 tvZoom.text = String.format(Locale.US, "%.1fx", nextZoom)
                 return true
             }
@@ -880,7 +825,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
             try {
                 cameraProvider.unbindAll()
-                val boundCamera: Camera = if (currentMode == CamMode.VIDEO) {
+                val boundCamera: Camera = if (isVideoMode) {
                     imageCapture = null
                     val recorder = Recorder.Builder()
                         .setQualitySelector(
@@ -901,9 +846,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 } else {
                     videoCapture = null
-                    // CRITICAL V8 CLARITY FIX: MAXIMIZE_QUALITY restores full hardware ISP MFNR & sharpening!
                     imageCapture = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .setFlashMode(flashMode)
                         .build()
                     cameraProvider.bindToLifecycle(
@@ -912,14 +856,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 camera = boundCamera
-                val zState = boundCamera.cameraInfo.zoomState.value
-                minZoomRatio = zState?.minZoomRatio ?: 1.0f
-                hasUltraWide = (minZoomRatio < 0.95f && lensFacing == CameraSelector.LENS_FACING_BACK)
-                usedUltraWideLens = false
-                if (hasUltraWide) {
-                    btnZUW.text = String.format(Locale.US, "%.1fx", minZoomRatio)
-                }
-
                 val c2Info = Camera2CameraInfo.from(boundCamera.cameraInfo)
                 isoRange = c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
                 exposureRange = c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
@@ -956,11 +892,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    // ==================== LIVE ENVIRONMENT & AUTO-LENS BRAIN ====================
+    // ==================== LIVE AUTOPILOT + HISTOGRAM BRAIN ====================
 
     @OptIn(ExperimentalGetImage::class)
     private fun analyzeFrame(imageProxy: ImageProxy) {
-        if (isCapturingPhoto || isPanoRunning) {
+        if (isCapturingPhoto) {
             imageProxy.close()
             return
         }
@@ -974,17 +910,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         latestAvgLuma = metrics.avgLuma
         latestHighlightRatio = metrics.highlightRatio
 
-        if (currentMode == CamMode.MANUAL || currentMode == CamMode.PANORAMA) {
+        if (currentMode == CamMode.MANUAL) {
             runOnUiThread {
                 overlayView.updateOverlay(
                     boxes = emptyList(),
                     score = 0,
                     roll = currentRollDeg,
-                    aiActive = (currentMode == CamMode.PANORAMA),
+                    aiActive = false,
                     recording = isRecording,
                     histogramBins = metrics.histBins,
                     clipWarning = metrics.highlightRatio > 0.12f,
-                    showHist = isHistogramEnabled && currentMode == CamMode.MANUAL
+                    showHist = isHistogramEnabled
                 )
             }
             imageProxy.close()
@@ -1004,7 +940,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     val fh = b.height().toFloat()
                     val aspect = if (fh > 0f) fw / fh else 0f
                     val hasEyes = f.leftEyeOpenProbability != null && f.rightEyeOpenProbability != null
-                    aspect in 0.55f..1.65f && (fw / uprightW) >= 0.07f && hasEyes
+                    aspect in 0.55f..1.65f && (fw / uprightW) >= 0.08f && hasEyes
                 }
 
                 if (validFaces.isNotEmpty()) {
@@ -1075,7 +1011,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         imgH: Float,
         m: SceneMetrics
     ) {
-        val isVideoMode = (currentMode == CamMode.VIDEO)
         val isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
         val roll = currentRollDeg
         val pitchZ = currentPitchZ
@@ -1093,32 +1028,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             else RectF(rawLeft, top, rawRight, bottom)
         }
 
-        val mainIdx = normBoxes.indices.maxByOrNull { normBoxes[it].width() * normBoxes[it].height() } ?: 0
-        val mainBox = normBoxes[mainIdx]
-        val mainFace = faces[mainIdx]
-
-        // Distance-aware auto-mode: Close/Mid = Portrait; Full-Body/Far = Wide Full; 2+ = Group Wide
-        val isClosePortrait = isSolo && (isFront || mainBox.width() >= 0.165f)
-        val isIndoorLowLight = m.avgLuma < 110
         val isNight = m.avgLuma < 52
         val isBacklit = m.highlightRatio > 0.16f && m.centerLuma < 122
         val isHarshSun = m.highlightRatio > 0.22f && m.avgLuma > 170
 
-        // Auto-switch to Ultra-Wide on supported phones for big groups
-        autoSwitchLensIfSupported(wantUltraWide = faces.size >= 3)
-
         val planTag = when {
             isVideoMode && isRecording -> "SUPER STEADY REC"
             isVideoMode -> "CINEMA VIDEO"
-            isNight -> "NIGHT FUSION"
-            !isSolo -> if (usedUltraWideLens) "UW GROUP" else "GROUP WIDE"
-            !isClosePortrait -> "WIDE FULL • SHARP"
+            isNight -> "NIGHTOGRAPHY"
+            isOnTripod && isBacklit -> "TRIPOD HDR5"
+            isOnTripod -> "TRIPOD PRO"
+            !isSolo -> "GROUP 3:4"
             isFront -> "SELFIE ${currentAperture.label}"
             else -> "PORTRAIT ${currentAperture.label}"
         }
 
         autoAdjustEnvironmentExposure(m, isBacklit, isHarshSun, isNight)
         applyEnvironmentHardwareProfile(isNight, isOnTripod)
+
+        val mainIdx = normBoxes.indices.maxByOrNull { normBoxes[it].width() * normBoxes[it].height() } ?: 0
+        val mainBox = normBoxes[mainIdx]
+        val mainFace = faces[mainIdx]
         autoFocusOnPoint(mainBox.centerX(), mainBox.centerY())
 
         var allEyesOpen = true
@@ -1147,10 +1077,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         var framingScore = 30
         var coachingTip = when {
             isVideoMode -> "Super Steady tracking locked"
-            !isSolo -> "✦ Group Wide Mode — sab sharp aayenge"
-            !isClosePortrait -> "✦ Full-Body Wide Mode — Zero fake blur"
-            isIndoorLowLight -> "✦ Deep Fusion Denoise Ready — hold steady"
-            else -> "✦ Portrait Ready • ${currentStyle.label}"
+            isNight -> "✦ Nightography Ready — hold steady"
+            isOnTripod -> "✦ Tripod Flagship • Hold pose..."
+            else -> "✦ Ready • ${currentStyle.label} + Editorial 4:5"
         }
         var voiceMsg = ""
 
@@ -1162,6 +1091,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             framingScore -= 14
             coachingTip = "Bahut paas ho, thoda peeche hato"
             voiceMsg = "Thoda peeche hato"
+        } else if (mainBox.top > 0.32f && mainBox.width() < 0.24f) {
+            framingScore -= 8
+            coachingTip = "Phone thoda upar ya seedha rakho (chhat kam aayegi)"
+            voiceMsg = "Phone thoda seedha karo"
         } else if (mainBox.centerX() < 0.16f || mainBox.centerX() > 0.84f) {
             framingScore -= 12
             coachingTip = "Thoda center me aao"
@@ -1180,15 +1113,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             expressionScore -= 6
             coachingTip = "Phone eye-level par upar lao"
             voiceMsg = "Phone thoda upar lao"
+        } else if (isBacklit) {
+            coachingTip = "Smart HDR 5 Active — highlights & face balanced"
         } else if (smile > 0.55f && framingScore >= 26) {
-            coachingTip = if (isOnTripod) "✦ Tripod Locked • Clicking..." else "✦ Perfect! Clicking..."
+            coachingTip = if (isOnTripod) "✦ Tripod Flagship • Clicking..." else "✦ Perfect! Clicking..."
         }
 
         val totalScore = (framingScore + expressionScore + lightScore + horizonScore + stabilityScore).coerceIn(0, 100)
         val faceTag = when {
             !allEyesOpen && !isVideoMode -> "BLINK"
             isShaking -> "SHAKE"
-            !isClosePortrait && isSolo -> "WIDE $totalScore%"
             totalScore >= 82 -> "✦ LOCKED $totalScore%"
             else -> "$totalScore%"
         }
@@ -1218,7 +1152,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 aiActive = true,
                 recording = isRecording,
                 tag = faceTag,
-                guide45 = isClosePortrait && !isVideoMode,
+                guide45 = isSolo && !isVideoMode,
                 objectTarget = false,
                 histogramBins = m.histBins,
                 clipWarning = m.highlightRatio > 0.12f,
@@ -1238,10 +1172,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         imgH: Float,
         m: SceneMetrics
     ) {
-        val isVideoMode = (currentMode == CamMode.VIDEO)
         val isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
         val roll = currentRollDeg
-        val isLandscapeHeld = abs(roll) > 55f
         val isOnTripod = tripodSteadyTicks >= 18
         val isShaking = shakeIntensity > 1.20f
 
@@ -1263,20 +1195,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val mainObj = normObjBoxes.maxByOrNull { it.width() * it.height() }
         val hasObject = mainObj != null
-        val objArea = if (mainObj != null) mainObj.width() * mainObj.height() else 0f
-        val isMacro = objArea >= 0.24f
-
-        // Auto-switch to Ultra-Wide on supported phones for wide open landscapes!
-        autoSwitchLensIfSupported(wantUltraWide = (!hasObject && (isLandscapeHeld || m.avgLuma > 110)))
 
         val planTag = when {
             isVideoMode && isRecording -> "SUPER STEADY REC"
             isVideoMode -> "CINEMA VIDEO"
-            isNight -> "NIGHT FUSION"
-            isMacro -> "MACRO DETAIL"
-            hasObject -> "OBJECT 4:5"
-            isLandscapeHeld -> if (usedUltraWideLens) "UW 16:9" else "WIDE 16:9"
-            else -> if (usedUltraWideLens) "ULTRA-WIDE" else "WIDE SCENE"
+            isNight -> "NIGHTOGRAPHY"
+            isOnTripod && hasObject -> "TRIPOD HDR5 OBJ"
+            isOnTripod -> "TRIPOD HDR5"
+            hasObject -> "OBJECT 4:5 HDR"
+            else -> "SCENE HDR5"
         }
 
         autoAdjustEnvironmentExposure(m, isBacklit, isHarshSun, isNight)
@@ -1286,7 +1213,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         else autoFocusOnPoint(0.5f, 0.5f)
 
         val lightScore = if (m.centerLuma in 60..200) 35 else 24
-        val horizonScore = if (abs(roll) <= 8f || isLandscapeHeld) 25 else 12
+        val horizonScore = if (abs(roll) <= 8f) 25 else 12
         val stabilityScore = if (isOnTripod) 25 else if (!isShaking) 20 else 5
         val framingScore = if (mainObj != null) {
             if (mainObj.centerX() in 0.18f..0.82f && mainObj.centerY() in 0.18f..0.82f) 15 else 9
@@ -1301,11 +1228,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val tip = when {
             isShaking -> "Haath steady rakho"
-            hasObject && objSig == lastObjectAutoClickSig -> "✦ Captured ✓ Naya angle ya object lao"
-            isMacro -> "✦ Macro Close-Up Locked — Ultra Crisp"
-            hasObject -> "✦ Object Locked • Crisp Studio Framing"
-            isLandscapeHeld -> "✦ Wide 16:9 Landscape Ready (PANO try karo extra wide ke liye)"
-            else -> "✦ Wide Scene Ready — Zero Blur"
+            hasObject && objSig == lastObjectAutoClickSig -> "✦ Object Captured ✓ Naya angle ya object lao"
+            isNight -> "✦ Nightography 3-Frame Stack Ready"
+            hasObject -> "✦ Object Locked • Smart HDR 5 + 4:5"
+            isOnTripod -> "✦ Tripod Smart HDR 5 Ready"
+            else -> "✦ Scene ProVisual Ready"
         }
 
         val allowAutoClick = !isVideoMode &&
@@ -1338,7 +1265,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 roll = roll,
                 aiActive = true,
                 recording = isRecording,
-                tag = if (isMacro) "MACRO $totalScore%" else if (hasObject) "OBJECT $totalScore%" else "",
+                tag = if (hasObject) "OBJECT $totalScore%" else "",
                 guide45 = hasObject && !isVideoMode,
                 objectTarget = true,
                 histogramBins = m.histBins,
@@ -1353,100 +1280,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // ==================== V8 AUTO-STITCH PANORAMA CAPTURE ====================
-
-    private fun startPanoramaCapture() {
-        val capture = imageCapture ?: return
-        if (isPanoRunning || isCapturingPhoto) return
-        isPanoRunning = true
-        stopPanoRequested = false
-        panoFiles.forEach { if (it.exists()) it.delete() }
-        panoFiles.clear()
-        updateUIState()
-        speakTip("Phone dheere right ghumao")
-        capturePanoStep(0, maxFrames = 5)
-    }
-
-    private fun capturePanoStep(step: Int, maxFrames: Int) {
-        val capture = imageCapture
-        if (capture == null || isFinishing || isDestroyed) {
-            finishPanoramaStitch()
-            return
-        }
-
-        showCoachStatus("✦ PANO ${step + 1}/$maxFrames — Dheere RIGHT → ghumao (Stop ke liye tap)", "#38BDF8", 4000L)
-        updateUIState()
-
-        val tempFile = File(cacheDir, "v8_pano_${System.currentTimeMillis()}_$step.jpg")
-        val outOpts = ImageCapture.OutputFileOptions.Builder(tempFile).build()
-
-        capture.takePicture(
-            outOpts,
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    panoFiles.add(tempFile)
-                    updateUIState()
-                    if (step + 1 < maxFrames && !stopPanoRequested) {
-                        mainHandler.postDelayed({ capturePanoStep(step + 1, maxFrames) }, 750L)
-                    } else {
-                        finishPanoramaStitch()
-                    }
-                }
-
-                override fun onError(exc: ImageCaptureException) {
-                    tempFile.delete()
-                    finishPanoramaStitch()
-                }
-            }
-        )
-    }
-
-    private fun finishPanoramaStitch() {
-        val snapshot = panoFiles.toList()
-        panoFiles.clear()
-        isPanoRunning = false
-        stopPanoRequested = false
-        isCapturingPhoto = true
-        updateUIState()
-
-        if (snapshot.isEmpty()) {
-            isCapturingPhoto = false
-            updateUIState()
-            return
-        }
-
-        showCoachStatus("✦ Stitching Wide Panorama (${snapshot.size} shots)...", "#38BDF8", 8000L)
-        val fileName = "AICAM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
-
-        ioExecutor.execute {
-            try {
-                val res = photoEngine.stitchPanoramaAndSave(snapshot, fileName)
-                updateGalleryThumbnail(res.uri)
-                runOnUiThread {
-                    showCoachStatus(res.summary, "#CCFF00", 4000L)
-                    Toast.makeText(this, res.summary, Toast.LENGTH_SHORT).show()
-                    speakTip("Panorama ready hai")
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this, "Pano error: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                snapshot.forEach { if (it.exists()) it.delete() }
-                runOnUiThread {
-                    isCapturingPhoto = false
-                    updateUIState()
-                }
-            }
-        }
-    }
-
-    // ==================== V8 DEEP FUSION & SMART HDR CAPTURE ENGINE ====================
+    // ==================== V7 FLAGSHIP MULTI-FRAME CAPTURE ENGINE ====================
 
     private fun triggerCapture(isAuto: Boolean) {
         val capture = imageCapture ?: return
-        if (isCapturingPhoto || isPanoRunning) return
+        if (isCapturingPhoto) return
         isCapturingPhoto = true
         updateUIState()
 
@@ -1455,26 +1293,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val isAutopilot = (currentMode == CamMode.AUTOPILOT)
         val styleSnapshot = currentStyle
         val apertureSnapshot = currentAperture
-        val uwSnapshot = usedUltraWideLens
         val runStudioApi = isAutopilot && isAiStudioApiEnabled && getGeminiKey().isNotBlank()
         val isOnTripod = tripodSteadyTicks >= 18
-        val isSteady = shakeIntensity < 0.55f
+        val isSteady = shakeIntensity < 0.45f
 
-        // Automatic Strategy Selection for ZERO Indoor Noise & Flagship Clarity!
         val strategy = when {
-            !isAutopilot -> CaptureStrategy.SINGLE_HQ
-            !isFusionEnabled -> CaptureStrategy.SINGLE_HQ
-            (isOnTripod || (!latestHasHuman && isSteady)) && latestHighlightRatio > 0.08f ->
+            !isAutopilot -> CaptureStrategy.BURST_BEST
+            isFusionEnabled && latestAvgLuma < 52 -> CaptureStrategy.NIGHTOGRAPHY_STACK
+            isFusionEnabled && (isOnTripod || (!latestHasHuman && isSteady)) && latestHighlightRatio > 0.06f ->
                 CaptureStrategy.SMART_HDR_FUSION
-            latestAvgLuma < 118 && isSteady ->
-                CaptureStrategy.DEEP_FUSION_DENOISE // Indoor & Night multi-frame ghost-rejected denoise!
             else -> CaptureStrategy.BURST_BEST
         }
 
-        val evBrackets: List<Int> = when (strategy) {
-            CaptureStrategy.SINGLE_HQ -> listOf(currentEvIndex)
-            CaptureStrategy.SMART_HDR_FUSION -> {
-                val r = camera?.cameraInfo?.exposureState?.exposureCompensationRange
+        val evBrackets: List<Int> = when {
+            !isAutopilot -> listOf(currentEvIndex)
+            strategy == CaptureStrategy.SMART_HDR_FUSION -> {
+                val cam = camera
+                val r = cam?.cameraInfo?.exposureState?.exposureCompensationRange
                 if (r != null && r.lower <= -2 && r.upper >= 2) {
                     listOf(
                         (currentEvIndex - 2).coerceIn(r.lower, r.upper),
@@ -1485,12 +1320,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     listOf(currentEvIndex, currentEvIndex, currentEvIndex)
                 }
             }
-            CaptureStrategy.DEEP_FUSION_DENOISE -> {
-                // 3 frames in dark night, 2 fast HQ frames in normal indoor rooms
-                if (latestAvgLuma < 58) listOf(currentEvIndex, currentEvIndex, currentEvIndex)
-                else listOf(currentEvIndex, currentEvIndex)
-            }
-            CaptureStrategy.BURST_BEST -> listOf(currentEvIndex, currentEvIndex)
+            else -> listOf(currentEvIndex, currentEvIndex, currentEvIndex)
         }
 
         val prefix = if (isAuto) "AICAM_AUTO_" else "AICAM_"
@@ -1509,7 +1339,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             isAutopilot = isAutopilot,
             style = styleSnapshot,
             aperture = apertureSnapshot,
-            uwSnapshot = uwSnapshot,
             runStudioApi = runStudioApi,
             restoreEv = currentEvIndex
         )
@@ -1526,7 +1355,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isAutopilot: Boolean,
         style: PhotoStyle,
         aperture: ApertureSetting,
-        uwSnapshot: Boolean,
         runStudioApi: Boolean,
         restoreEv: Int
     ) {
@@ -1540,10 +1368,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val total = evBrackets.size
         val stepLabel = when (strategy) {
-            CaptureStrategy.SMART_HDR_FUSION -> "✦ Smart HDR 5 (${step + 1}/$total) • Hold still"
-            CaptureStrategy.DEEP_FUSION_DENOISE -> "✦ Deep Fusion Denoise (${step + 1}/$total) • Hold still"
-            CaptureStrategy.BURST_BEST -> if (total > 1) "✦ HQ Sharp Burst (${step + 1}/$total)" else "✦ Capturing HQ..."
-            CaptureStrategy.SINGLE_HQ -> "✦ Capturing HQ..."
+            CaptureStrategy.SMART_HDR_FUSION -> "✦ Smart HDR 5 Bracket ${step + 1}/$total • Hold still"
+            CaptureStrategy.NIGHTOGRAPHY_STACK -> "✦ Nightography Stack ${step + 1}/$total • Hold still"
+            CaptureStrategy.BURST_BEST -> if (total > 1) "✦ Pro Burst ${step + 1}/$total" else "✦ Capturing..."
         }
         showCoachStatus(stepLabel, "#CCFF00", 2500L)
 
@@ -1557,7 +1384,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         mainHandler.postDelayed({
             val activeCapture = imageCapture ?: return@postDelayed
-            val tempFile = File(cacheDir, "v8_shot_${System.currentTimeMillis()}_$step.jpg")
+            val tempFile = File(cacheDir, "v7_shot_${System.currentTimeMillis()}_$step.jpg")
             val outOpts = ImageCapture.OutputFileOptions.Builder(tempFile).build()
 
             activeCapture.takePicture(
@@ -1569,13 +1396,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         if (step + 1 < total) {
                             captureSequenceStep(
                                 step + 1, evBrackets, strategy, capturedFiles, fileName,
-                                rollSnapshot, isFront, isAutopilot, style, aperture, uwSnapshot, runStudioApi, restoreEv
+                                rollSnapshot, isFront, isAutopilot, style, aperture, runStudioApi, restoreEv
                             )
                         } else {
                             if (isBracketed) camera?.cameraControl?.setExposureCompensationIndex(restoreEv)
                             finishFlagshipPipeline(
                                 capturedFiles, strategy, fileName, rollSnapshot, isFront,
-                                isAutopilot, style, aperture, uwSnapshot, runStudioApi
+                                isAutopilot, style, aperture, runStudioApi
                             )
                         }
                     }
@@ -1585,8 +1412,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         if (isBracketed) camera?.cameraControl?.setExposureCompensationIndex(restoreEv)
                         if (capturedFiles.isNotEmpty()) {
                             finishFlagshipPipeline(
-                                capturedFiles, CaptureStrategy.SINGLE_HQ, fileName, rollSnapshot, isFront,
-                                isAutopilot, style, aperture, uwSnapshot, runStudioApi
+                                capturedFiles, CaptureStrategy.BURST_BEST, fileName, rollSnapshot, isFront,
+                                isAutopilot, style, aperture, runStudioApi
                             )
                         } else {
                             isCapturingPhoto = false
@@ -1608,10 +1435,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isAutopilot: Boolean,
         style: PhotoStyle,
         aperture: ApertureSetting,
-        uwSnapshot: Boolean,
         runStudioApi: Boolean
     ) {
-        showCoachStatus("✦ Cleaning Noise + Flagship Clarity...", "#CCFF00", 6000L)
+        val statusText = when (strategy) {
+            CaptureStrategy.SMART_HDR_FUSION -> "✦ Fusing Smart HDR 5 + Editorial Crop..."
+            CaptureStrategy.NIGHTOGRAPHY_STACK -> "✦ Stacking Nightography Frames..."
+            CaptureStrategy.BURST_BEST -> "✦ Processing Photonic HDR + Editorial 4:5..."
+        }
+        showCoachStatus(statusText, "#CCFF00", 6000L)
 
         ioExecutor.execute {
             try {
@@ -1632,8 +1463,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         rollDeg = rollSnapshot,
                         isFrontCamera = isFront,
                         style = style,
-                        aperture = aperture,
-                        usedUltraWideLens = uwSnapshot
+                        aperture = aperture
                     )
                     updateGalleryThumbnail(result.uri)
                     runOnUiThread {
@@ -1930,7 +1760,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         AlertDialog.Builder(this)
             .setTitle("✦ Optional API Setup")
-            .setMessage("Bina API ke bhi poora Flagship V8 100% offline chalega. Key save karke ✦ TIP ya background ✦ API chala sakte ho.")
+            .setMessage("Bina API ke bhi poora Flagship V7 100% offline chalega. Key save karke ✦ TIP ya background ✦ API chala sakte ho.")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
                 val newKey = etKey.text.toString().trim()
